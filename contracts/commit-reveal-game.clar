@@ -189,92 +189,180 @@
   )
 )
 
-;; (define-public (finalize-game (game-id uint))
-;;   (let
-;;     (
-;;       (game (unwrap! (map-get? games game-id) ERR_GAME_NOT_FOUND))
-;;     )
-;;     (asserts! (> stacks-block-height (get reveal-end-block game)) ERR_GAME_ENDED)
-;;     (asserts! (not (is-eq (get status game) GAME_STATUS_ENDED)) ERR_GAME_ENDED)
-;;     (asserts! (>= (get player-count game) MIN_PLAYERS) ERR_INSUFFICIENT_PLAYERS)
+(define-public (finalize-game (game-id uint))
+  (let
+    (
+      (game (unwrap! (map-get? games game-id) ERR_GAME_NOT_FOUND))
+    )
+    (asserts! (> stacks-block-height (get reveal-end-block game)) ERR_GAME_ENDED)
+    (asserts! (not (is-eq (get status game) GAME_STATUS_ENDED)) ERR_GAME_ENDED)
     
-;;     (let
-;;       (
-;;         (winner (determine-winner game-id (get player-count game)))
-;;         (prize (get prize-pool game))
-;;       )
-;;       (map-set games game-id
-;;         (merge game {
-;;           status: GAME_STATUS_ENDED,
-;;           winner: winner
-;;         })
-;;       )
-      
-;;       (match winner
-;;         winning-player
-;;         (begin
-;;           (if (> prize u0)
-;;             (try! (as-contract (stx-transfer? prize tx-sender winning-player)))
-;;             true
-;;           )
-;;           (ok (some winning-player))
-;;         )
-;;         (ok none)
-;;       )
-;;     )
-;;   )
-;; )
+    (if (< (get player-count game) MIN_PLAYERS)
+      (unwrap-panic (refund-failed-game game-id game))
+      (unwrap-panic (resolve-successful-game game-id game))
+    )
+    (ok true)
+  )
+)
 
-;; (define-private (determine-winner (game-id uint) (player-count uint))
-;;   (let
-;;     (
-;;       (target-number (mod (+ stacks-block-height game-id) u100))
-;;     )
-;;     ;; Inline the find-closest-player logic here to avoid mutual recursion
-;;     (let
-;;       (
-;;         (winner (find-closest-player game-id player-count target-number u0 none u1000))
-;;       )
-;;       winner
-;;     )
-;;   )
-;; )
+(define-private (refund-failed-game (game-id uint) (game { creator: principal, status: uint, commit-end-block: uint, reveal-end-block: uint, entry-fee: uint, prize-pool: uint, player-count: uint, winner: (optional principal) }))
+  (let
+    (
+      (entry-fee (get entry-fee game))
+      (player-count (get player-count game))
+    )
+    (map-set games game-id
+      (merge game { status: GAME_STATUS_ENDED, winner: none })
+    )
+    (if (> entry-fee u0)
+      (unwrap-panic (process-refunds game-id player-count u0))
+      true
+    )
+    (ok true)
+  )
+)
 
-;; Helper function to find the player whose revealed number is closest to the target number
-;; (define-private (find-closest-player (game-id uint) (player-count uint) (target-number uint) (index uint) (current-winner (optional principal)) (closest-diff uint))
-;;   (if (>= index player-count)
-;;     current-winner
-;;     (let
-;;       (
-;;         (player (map-get? game-player-list { game-id: game-id, index: index }))
-;;       )
-;;       (match player p
-;;         (let
-;;           (
-;;             (player-data (map-get? game-players { game-id: game-id, player: p }))
-;;           )
-;;           (match player-data pd
-;;             (if (and (get revealed pd) (is-some (get revealed-number pd)))
-;;               (let
-;;                 (
-;;                   (revealed-number (unwrap! (get revealed-number pd) (err u999)))
-;;                   (diff (abs (to-int (sub target-number revealed-number))))
-;;                 )
-;;                 (if (< diff closest-diff)
-;;                   (find-closest-player game-id player-count target-number (+ index u1) (some p) diff)
-;;                   (find-closest-player game-id player-count target-number (+ index u1) current-winner closest-diff)
-;;                 )
-;;               )
-;;               (find-closest-player game-id player-count target-number (+ index u1) current-winner closest-diff)
-;;             )
-;;           )
-;;           (find-closest-player game-id player-count target-number (+ index u1) current-winner closest-diff)
-;;         )
-;;         (find-closest-player game-id player-count target-number (+ index u1) current-winner closest-diff)
-;;       )
-;;     )
-;;   )
-;; )
+(define-private (resolve-successful-game (game-id uint) (game { creator: principal, status: uint, commit-end-block: uint, reveal-end-block: uint, entry-fee: uint, prize-pool: uint, player-count: uint, winner: (optional principal) }))
+  (let
+    (
+      (target-number (mod (+ stacks-block-height game-id) u100))
+      (winners-data (find-winners game-id (get player-count game) target-number))
+      (winner-list (get winners winners-data))
+      (prize-pool (get prize-pool game))
+    )
+    (map-set games game-id
+      (merge game { 
+        status: GAME_STATUS_ENDED, 
+        winner: (if (> (len winner-list) u0) (some (unwrap-panic (element-at winner-list u0))) none)
+      })
+    )
+    (if (and (> prize-pool u0) (> (len winner-list) u0))
+      (unwrap-panic (distribute-prizes winner-list prize-pool))
+      true
+    )
+    (unwrap-panic (update-winner-stats winner-list prize-pool))
+    (ok true)
+  )
+)
+
+(define-private (find-winners (game-id uint) (player-count uint) (target-number uint))
+  (let
+    (
+      (result (fold check-player-score (list u0 u1 u2 u3 u4 u5 u6 u7 u8 u9) { winners: (list), closest-diff: u1000, target: target-number, game-id: game-id, max-players: player-count }))
+    )
+    result
+  )
+)
+
+(define-private (check-player-score (index uint) (acc { winners: (list 10 principal), closest-diff: uint, target: uint, game-id: uint, max-players: uint }))
+  (if (>= index (get max-players acc))
+    acc
+    (let
+      (
+        (player-opt (map-get? game-player-list { game-id: (get game-id acc), index: index }))
+      )
+      (match player-opt player
+        (let
+          (
+            (player-data-opt (map-get? game-players { game-id: (get game-id acc), player: player }))
+          )
+          (match player-data-opt player-data
+            (if (and (get revealed player-data) (is-some (get revealed-number player-data)))
+              (let
+                (
+                  (revealed-number (unwrap-panic (get revealed-number player-data)))
+                  (diff (if (>= revealed-number (get target acc)) 
+                         (- revealed-number (get target acc)) 
+                         (- (get target acc) revealed-number)))
+                )
+                (if (< diff (get closest-diff acc))
+                  { winners: (list player), closest-diff: diff, target: (get target acc), game-id: (get game-id acc), max-players: (get max-players acc) }
+                  (if (is-eq diff (get closest-diff acc))
+                    (merge acc { winners: (unwrap-panic (as-max-len? (append (get winners acc) player) u10)) })
+                    acc
+                  )
+                )
+              )
+              acc
+            )
+            acc
+          )
+        )
+        acc
+      )
+    )
+  )
+)
+
+(define-private (process-refunds (game-id uint) (player-count uint) (index uint))
+  (let
+    (
+      (game (unwrap! (map-get? games game-id) (ok true)))
+      (entry-fee (get entry-fee game))
+      (refund-data { game-id: game-id, entry-fee: entry-fee, player-count: player-count })
+    )
+    (fold process-single-refund (list u0 u1 u2 u3 u4 u5 u6 u7 u8 u9) refund-data)
+    (ok true)
+  )
+)
+
+(define-private (process-single-refund (index uint) (refund-data { game-id: uint, entry-fee: uint, player-count: uint }))
+  (if (>= index (get player-count refund-data))
+    refund-data
+    (let
+      (
+        (player-opt (map-get? game-player-list { game-id: (get game-id refund-data), index: index }))
+      )
+      (match player-opt player
+        (begin
+          (if (> (get entry-fee refund-data) u0)
+            (unwrap-panic (as-contract (stx-transfer? (get entry-fee refund-data) tx-sender player)))
+            true
+          )
+          refund-data
+        )
+        refund-data
+      )
+    )
+  )
+)
+
+(define-private (distribute-prizes (winners (list 10 principal)) (total-prize uint))
+  (let
+    (
+      (winner-count (len winners))
+      (prize-per-winner (/ total-prize winner-count))
+      (distribution-data { prize: prize-per-winner, total-distributed: u0 })
+    )
+    (fold distribute-single-prize winners distribution-data)
+    (ok true)
+  )
+)
+
+(define-private (distribute-single-prize (winner principal) (acc { prize: uint, total-distributed: uint }))
+  (if (> (get prize acc) u0)
+    (begin
+      (unwrap-panic (as-contract (stx-transfer? (get prize acc) tx-sender winner)))
+      (merge acc { total-distributed: (+ (get total-distributed acc) (get prize acc)) })
+    )
+    acc
+  )
+)
+
+(define-private (update-winner-stats (winners (list 10 principal)) (total-prize uint))
+  (let
+    (
+      (winner-count (len winners))
+      (prize-per-winner (if (> winner-count u0) (/ total-prize winner-count) u0))
+    )
+    (map update-winner-record winners)
+    (ok true)
+  )
+)
+
+(define-private (update-winner-record (winner principal))
+  (unwrap-panic (record-game-completion winner true u0))
+)
 
 (define-read-only (get-game (game-id uint))
   (map-get? games game-id)
