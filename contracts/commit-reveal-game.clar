@@ -10,6 +10,7 @@
 (define-constant ERR_INVALID_REVEAL (err u108))
 (define-constant ERR_INSUFFICIENT_PLAYERS (err u109))
 (define-constant ERR_GAME_FULL (err u110))
+(define-constant ERR_INVALID_GAME_CONFIG (err u111))
 
 (define-constant GAME_STATUS_COMMIT u1)
 (define-constant GAME_STATUS_REVEAL u2)
@@ -51,7 +52,10 @@
     entry-fee: uint,
     prize-pool: uint,
     player-count: uint,
-    winner: (optional principal)
+    winner: (optional principal),
+    min-players: uint,
+    max-players: uint,
+    target-range: uint
   }
 )
 
@@ -87,7 +91,43 @@
         entry-fee: entry-fee,
         prize-pool: u0,
         player-count: u0,
-        winner: none
+        winner: none,
+        min-players: MIN_PLAYERS,
+        max-players: MAX_PLAYERS,
+        target-range: u100
+      }
+    )
+    (var-set game-counter game-id)
+    (ok game-id)
+  )
+)
+
+(define-public (create-custom-game (entry-fee uint) (commit-blocks uint) (reveal-blocks uint) (min-players uint) (max-players uint) (target-range uint))
+  (let
+    (
+      (game-id (+ (var-get game-counter) u1))
+      (commit-end (+ stacks-block-height commit-blocks))
+      (reveal-end (+ commit-end reveal-blocks))
+    )
+    (asserts! (and (>= min-players u2) (<= min-players u10)) ERR_INVALID_GAME_CONFIG)
+    (asserts! (and (>= max-players min-players) (<= max-players u10)) ERR_INVALID_GAME_CONFIG)
+    (asserts! (and (> commit-blocks u0) (<= commit-blocks u1000)) ERR_INVALID_GAME_CONFIG)
+    (asserts! (and (> reveal-blocks u0) (<= reveal-blocks u1000)) ERR_INVALID_GAME_CONFIG)
+    (asserts! (and (>= target-range u10) (<= target-range u1000)) ERR_INVALID_GAME_CONFIG)
+    
+    (map-set games game-id
+      {
+        creator: tx-sender,
+        status: GAME_STATUS_COMMIT,
+        commit-end-block: commit-end,
+        reveal-end-block: reveal-end,
+        entry-fee: entry-fee,
+        prize-pool: u0,
+        player-count: u0,
+        winner: none,
+        min-players: min-players,
+        max-players: max-players,
+        target-range: target-range
       }
     )
     (var-set game-counter game-id)
@@ -105,7 +145,7 @@
     (asserts! (is-eq (get status game) GAME_STATUS_COMMIT) ERR_GAME_ENDED)
     (asserts! (<= stacks-block-height (get commit-end-block game)) ERR_COMMIT_PHASE_ENDED)
     (asserts! (is-none player-data) ERR_ALREADY_COMMITTED)
-    (asserts! (< current-count MAX_PLAYERS) ERR_GAME_FULL)
+    (asserts! (< current-count (get max-players game)) ERR_GAME_FULL)
     
     (if (> (get entry-fee game) u0)
       (try! (stx-transfer? (get entry-fee game) tx-sender (as-contract tx-sender)))
@@ -197,7 +237,7 @@
     (asserts! (> stacks-block-height (get reveal-end-block game)) ERR_GAME_ENDED)
     (asserts! (not (is-eq (get status game) GAME_STATUS_ENDED)) ERR_GAME_ENDED)
     
-    (if (< (get player-count game) MIN_PLAYERS)
+    (if (< (get player-count game) (get min-players game))
       (unwrap-panic (refund-failed-game game-id game))
       (unwrap-panic (resolve-successful-game game-id game))
     )
@@ -205,7 +245,7 @@
   )
 )
 
-(define-private (refund-failed-game (game-id uint) (game { creator: principal, status: uint, commit-end-block: uint, reveal-end-block: uint, entry-fee: uint, prize-pool: uint, player-count: uint, winner: (optional principal) }))
+(define-private (refund-failed-game (game-id uint) (game { creator: principal, status: uint, commit-end-block: uint, reveal-end-block: uint, entry-fee: uint, prize-pool: uint, player-count: uint, winner: (optional principal), min-players: uint, max-players: uint, target-range: uint }))
   (let
     (
       (entry-fee (get entry-fee game))
@@ -222,10 +262,10 @@
   )
 )
 
-(define-private (resolve-successful-game (game-id uint) (game { creator: principal, status: uint, commit-end-block: uint, reveal-end-block: uint, entry-fee: uint, prize-pool: uint, player-count: uint, winner: (optional principal) }))
+(define-private (resolve-successful-game (game-id uint) (game { creator: principal, status: uint, commit-end-block: uint, reveal-end-block: uint, entry-fee: uint, prize-pool: uint, player-count: uint, winner: (optional principal), min-players: uint, max-players: uint, target-range: uint }))
   (let
     (
-      (target-number (mod (+ stacks-block-height game-id) u100))
+      (target-number (mod (+ stacks-block-height game-id) (get target-range game)))
       (winners-data (find-winners game-id (get player-count game) target-number))
       (winner-list (get winners winners-data))
       (prize-pool (get prize-pool game))
@@ -374,6 +414,21 @@
 
 (define-read-only (get-current-game-id)
   (var-get game-counter)
+)
+
+(define-read-only (get-game-config (game-id uint))
+  (let
+    (
+      (game (unwrap! (map-get? games game-id) none))
+    )
+    (some {
+      min-players: (get min-players game),
+      max-players: (get max-players game),
+      target-range: (get target-range game),
+      commit-end-block: (get commit-end-block game),
+      reveal-end-block: (get reveal-end-block game)
+    })
+  )
 )
 
 (define-read-only (generate-commit-hash (number uint) (player principal) (nonce uint))
