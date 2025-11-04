@@ -245,6 +245,19 @@
   )
 )
 
+(define-public (cancel-game (game-id uint))
+  (let
+    (
+      (game (unwrap! (map-get? games game-id) ERR_GAME_NOT_FOUND))
+    )
+    (asserts! (is-eq tx-sender (get creator game)) ERR_NOT_AUTHORIZED)
+    (asserts! (is-eq (get status game) GAME_STATUS_COMMIT) ERR_GAME_ENDED)
+    (asserts! (<= stacks-block-height (get commit-end-block game)) ERR_COMMIT_PHASE_ENDED)
+    (unwrap-panic (refund-failed-game game-id game))
+    (ok true)
+  )
+)
+
 (define-private (refund-failed-game (game-id uint) (game { creator: principal, status: uint, commit-end-block: uint, reveal-end-block: uint, entry-fee: uint, prize-pool: uint, player-count: uint, winner: (optional principal), min-players: uint, max-players: uint, target-range: uint }))
   (let
     (
